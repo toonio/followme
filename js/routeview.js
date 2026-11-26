@@ -29,19 +29,120 @@ var RouteView = (function () {
   var GRID = '#2a323d';
   var SURFACE_DARK = '#0d1117';
 
-  /**
-   * One sample per gap between stored points: where it ended, when, how far in,
-   * and how fast that stretch was.
-   */
-  function samplesOf(points) {
-    var out = [], cum = 0;
-    for (var i = 1; i < points.length; i++) {
-      var d = Utils.haversine(points[i - 1], points[i]);
-      var dt = points[i].t - points[i - 1].t;
-      cum += d;
-      if (!isFinite(dt) || dt <= 0 || !isFinite(d)) continue;
-      out.push({ point: points[i], t: points[i].t, cum: cum, mps: d / dt });
+  var GRID_SEC = 10;       // one sample every ten seconds, whatever the road did
+  var WINDOW_SEC = 30;     // each speed read across this much time, centred
+
+  /** The stored points carrying cumulative distance, time strictly increasing. */
+  function cumulative(points) {
+    var out = [];
+    (points || []).forEach(function (p) {
+      if (!p || !isFinite(p.t) || !isFinite(p.lat) || !isFinite(p.lng)) return;
+      if (out.length && p.t <= out[out.length - 1].t) return;
+      var d = 0;
+      if (out.length) {
+        var prev = out[out.length - 1];
+        var step = Utils.haversine(prev.point, p);
+        d = prev.d + (isFinite(step) ? step : 0);
+      }
+      out.push({ t: p.t, d: d, point: p });
+    });
+    return out;
+  }
+
+  /** The last trace entry at or before t. */
+  function indexAt(trace, t) {
+    var lo = 0, hi = trace.length - 1;
+    while (lo < hi) {
+      var mid = (lo + hi + 1) >> 1;
+      if (trace[mid].t <= t) lo = mid; else hi = mid - 1;
     }
+    return lo;
+  }
+
+  function lerpAt(trace, t, pick) {
+    var i = indexAt(trace, t);
+    if (i >= trace.length - 1) { var last = trace[trace.length - 1]; return pick(last, last, 0); }
+    var a = trace[i], b = trace[i + 1];
+    return pick(a, b, (b.t === a.t) ? 0 : Utils.clamp((t - a.t) / (b.t - a.t), 0, 1));
+  }
+
+  function distanceAt(trace, t) {
+    return lerpAt(trace, t, function (a, b, f) { return a.d + (b.d - a.d) * f; });
+  }
+
+  function positionAt(trace, t) {
+    return lerpAt(trace, t, function (a, b, f) {
+      return {
+        lat: a.point.lat + (b.point.lat - a.point.lat) * f,
+        lng: a.point.lng + (b.point.lng - a.point.lng) * f
+      };
+    });
+  }
+
+  /**
+   * The speed series, on a fixed time grid.
+   *
+   * The stored trace is simplified geometrically, so its points sit where the road
+   * bends rather than at regular moments: on an ordinary run the gaps between them
+   * run from four seconds to three minutes. One sample per gap gave a line whose
+   * detail followed the road instead of the running, and whose sharpest features
+   * came from its shortest gaps — which are at corners, where the fixes are worst.
+   * Five metres of GPS error across four seconds is 4.5 km/h, about the entire
+   * range of a steady run.
+   *
+   * So distance is interpolated along the trace and speed read over a window of
+   * fixed length: the detail no longer depends on the road, and the noise is
+   * divided by the window rather than by the gap.
+   *
+   * `totalMeters` is the distance measured from the full-resolution trace, before
+   * simplification. The simplified trace is shorter, because it cuts corners — a
+   * few percent on a road run — so without this the chart disagrees with the
+   * splits printed beside it. Scaling makes neither figure truer. It stops one
+   * screen showing two.
+   */
+  function samplesOf(points, totalMeters) {
+    var trace = cumulative(points);
+    if (trace.length < 2) return [];
+
+    var t0 = trace[0].t, tEnd = trace[trace.length - 1].t;
+    var span = tEnd - t0;
+    if (span <= 0) return [];
+
+    var traced = trace[trace.length - 1].d;
+    /* A stored total wildly adrift of the trace is not a correction to it, it is a
+       disagreement about which run this is. Trust the geometry in front of us. */
+    var scale = 1;
+    if (isFinite(totalMeters) && totalMeters > 0 && traced > 0) {
+      var k = totalMeters / traced;
+      if (k > 0.8 && k < 1.25) scale = k;
+    }
+
+    // A short run still gets a readable number of samples.
+    var step = Math.min(GRID_SEC, Math.max(1, span / 12));
+    var win = Math.min(WINDOW_SEC, Math.max(step, span / 4));
+
+    function sampleAt(at) {
+      var lo = Math.max(t0, at - win / 2);
+      var hi = Math.min(tEnd, at + win / 2);
+      if (hi <= lo) return null;
+      return {
+        point: positionAt(trace, at),
+        t: at,
+        cum: distanceAt(trace, at) * scale,
+        mps: (distanceAt(trace, hi) - distanceAt(trace, lo)) * scale / (hi - lo)
+      };
+    }
+
+    var out = [];
+    for (var t = t0; t < tEnd; t += step) {
+      var s = sampleAt(t);
+      if (s) out.push(s);
+    }
+    /* The run rarely divides into whole steps, so the grid stops short of the end.
+       Land the last sample on it: otherwise the line gives up a few seconds early
+       and the distance beside it never reaches the one on the card. */
+    var end = sampleAt(tEnd);
+    if (end && (!out.length || out[out.length - 1].t < tEnd)) out.push(end);
     return out;
   }
 
@@ -227,7 +328,7 @@ var RouteView = (function () {
     body.appendChild(UI.el('div', { class: 'route-big' }, [map]));
     body.appendChild(UI.routeLegend(map.__speedDomain));
 
-    var samples = samplesOf(run.points);
+    var samples = samplesOf(run.points, run.distanceMeters);
     var readout = UI.el('p', { class: 'route-readout' });
     var facts = [
       Utils.formatKm(run.distanceMeters) + ' km',

@@ -51,8 +51,11 @@ var Utils = (function () {
   /** Seconds per km -> "5:57". */
   function formatPace(secPerKm) {
     if (!isFinite(secPerKm) || secPerKm <= 0 || secPerKm > 5999) return '--:--';
-    var m = Math.floor(secPerKm / 60);
-    return m + ':' + pad2(Math.round(secPerKm % 60));
+    /* Round the whole value, then split it. Rounding only the seconds turns
+       9:59.7 into "9:60" — which the live readout showed, because it formats an
+       unrounded pace while a stored one is already a whole number. */
+    var whole = Math.round(secPerKm);
+    return Math.floor(whole / 60) + ':' + pad2(whole % 60);
   }
 
   function formatKm(metres, digits) {
